@@ -66,6 +66,12 @@ from src.knowledge_advisor import (
     ContextualTechnicalReference,
     EquipmentMatchLevel,
 )
+from src.industrial_agent import (
+    IndustrialAgentContextAssembler,
+    IndustrialAgentContext,
+    IndustrialAdvisoryReport,
+    generate_industrial_advisory,
+)
 from src.hub import (
     compute_project_summary,
     compute_dataset_registry,
@@ -404,6 +410,21 @@ def get_knowledge_advisor() -> TechnicalKnowledgeAdvisor:
     k_index = get_knowledge_search_index()
     eq_reg = get_equipment_registry()
     return TechnicalKnowledgeAdvisor(k_index, eq_reg)
+
+
+@st.cache_resource
+def get_industrial_agent_assembler() -> IndustrialAgentContextAssembler:
+    """Initialize the Industrial Intelligence Agent context assembler."""
+    store = EvidenceStore()
+    eq_reg = get_equipment_registry()
+    k_advisor = get_knowledge_advisor()
+    hist_store = get_history_store()
+    return IndustrialAgentContextAssembler(
+        store=store,
+        equipment_registry=eq_reg,
+        knowledge_advisor=k_advisor,
+        history_store=hist_store,
+    )
 
 
 def render_evidence_ingestion(
@@ -1134,6 +1155,146 @@ def render_fault_analysis(
                 if saved_commentary:
                     st.warning("AI-generated, unverified commentary — not evidence or a verified finding.")
                     st.text(saved_commentary)
+
+        st.markdown("---")
+        # -------------------------------------------------------------------
+        # M9.5.4: Industrial Intelligence Advisory Report UI
+        # -------------------------------------------------------------------
+        st.markdown("#### 🤖 Industrial Intelligence Advisory Report")
+        st.caption(
+            "Synthesizes deterministic diagnostic findings, reviewed equipment taxonomy, "
+            "engineering standards, and historical outcomes into an advisory evaluation. "
+            "Advisory reports are retained in session memory only, never modify database records, "
+            "and are scoped strictly to the selected incident."
+        )
+
+        agent_opt_in = st.checkbox(
+            "Enable Industrial Intelligence Advisory for this session",
+            key=f"agent_advisory_opt_in_{target_ds_id}",
+            value=False,
+        )
+
+        advisory_report_key = f"industrial_advisory_report_{target_ds_id}_{incident_id}"
+
+        if agent_opt_in:
+            try:
+                try:
+                    streamlit_secrets = st.secrets
+                except FileNotFoundError:
+                    streamlit_secrets = {}
+                agent_gateway_config = load_gateway_config(
+                    True,
+                    secrets=streamlit_secrets,
+                )
+            except GatewayError as exc:
+                st.info(f"AI Gateway configuration: {exc}")
+            else:
+                col_btn, col_info = st.columns([2, 5])
+                with col_btn:
+                    generate_btn = st.button(
+                        "Generate Advisory Report 📑",
+                        key=f"btn_gen_advisory_{target_ds_id}_{incident_id}",
+                    )
+                with col_info:
+                    st.caption("Gathers local context and sends bounded summary to gateway.")
+
+                if generate_btn:
+                    with st.spinner("Assembling local context and generating advisory evaluation..."):
+                        try:
+                            assembler = get_industrial_agent_assembler()
+                            agent_ctx = assembler.assemble_context(
+                                incident_id=incident_id,
+                                dataset_id=target_ds_id,
+                                analysis_result=analysis_result,
+                                incident_facts=incident_dict,
+                            )
+                            report = generate_industrial_advisory(
+                                config=agent_gateway_config,
+                                context=agent_ctx,
+                            )
+                            st.session_state[advisory_report_key] = report
+                        except GatewayError as gw_exc:
+                            st.error(f"Advisory Generation Failed: {gw_exc}")
+                            st.session_state.pop(advisory_report_key, None)
+                        except Exception as gen_exc:
+                            st.error(f"Context Gathering Error: {gen_exc}")
+                            st.session_state.pop(advisory_report_key, None)
+
+                saved_report: Optional[IndustrialAdvisoryReport] = st.session_state.get(advisory_report_key)
+                if saved_report:
+                    with st.container(border=True):
+                        # Prominent Mandatory Disclaimer Banner
+                        st.warning(f"⚠️ **{saved_report.disclaimer}**")
+                        st.caption(f"Generated at: `{saved_report.generated_at}` | Target: `{incident_id}` (Dataset: `{target_ds_id}`)")
+
+                        # 1. Diagnostic Explanation
+                        st.markdown("##### 1. Diagnostic Explanation & Physical Failure Mechanism")
+                        st.markdown(f"**Primary Hypothesis:** `{saved_report.diagnostic_explanation.primary_hypothesis_title}`")
+                        st.markdown(f"> *{saved_report.diagnostic_explanation.physical_mechanism_explanation}*")
+
+                        c_col1, c_col2 = st.columns(2)
+                        with c_col1:
+                            if saved_report.diagnostic_explanation.contributing_factors:
+                                st.markdown("**Contributing Factors:**")
+                                for factor in saved_report.diagnostic_explanation.contributing_factors:
+                                    st.markdown(f"- {factor}")
+                        with c_col2:
+                            if saved_report.diagnostic_explanation.contradicting_factors:
+                                st.markdown("**Contradicting / Counter Factors:**")
+                                for cfactor in saved_report.diagnostic_explanation.contradicting_factors:
+                                    st.markdown(f"- {cfactor}")
+
+                        st.markdown("---")
+
+                        # 2. Maintenance Recommendations
+                        st.markdown("##### 2. Maintenance Recommendations & Procedures")
+                        if not saved_report.maintenance_recommendations:
+                            st.info("No specific maintenance actions recommended.")
+                        else:
+                            for m_idx, rec in enumerate(saved_report.maintenance_recommendations, 1):
+                                with st.container(border=True):
+                                    st.markdown(f"**Action #{m_idx}: {rec.action_type}** | Priority: `{rec.priority}`")
+                                    st.markdown(f"**Procedure:** {rec.recommended_procedure}")
+                                    st.markdown(f"🛡️ **Safety Precaution:** *{rec.safety_precaution}*")
+                                    st.caption(f"📖 **Authoritative Reference:** {rec.authoritative_reference}")
+
+                        st.markdown("---")
+
+                        # 3. Reliability Assessment
+                        st.markdown("##### 3. Reliability Assessment & Failure Pattern Analysis")
+                        st.markdown(f"**Recurrence Risk:** `{saved_report.reliability_assessment.recurrence_risk}`")
+                        st.markdown(f"**Pattern Analysis:** {saved_report.reliability_assessment.failure_pattern_analysis}")
+                        st.markdown(f"**Fleet / Plant Impact:** {saved_report.reliability_assessment.fleet_impact_commentary}")
+
+                        st.markdown("---")
+
+                        # 4. Uncertainty & Missing Information
+                        st.markdown("##### 4. Missing Information & Technical Uncertainties")
+                        u_col1, u_col2, u_col3 = st.columns(3)
+                        with u_col1:
+                            st.caption("Missing Information")
+                            for item in saved_report.uncertainty_and_gaps.missing_information:
+                                st.markdown(f"- {item}")
+                        with u_col2:
+                            st.caption("Assumptions Made")
+                            for item in saved_report.uncertainty_and_gaps.assumptions_made:
+                                st.markdown(f"- {item}")
+                        with u_col3:
+                            st.caption("Unverified Parameters")
+                            for item in saved_report.uncertainty_and_gaps.unverified_parameters:
+                                st.markdown(f"- {item}")
+
+                        st.markdown("---")
+
+                        # 5. Validation Checks
+                        st.markdown("##### 5. Recommended Validation Checks")
+                        if not saved_report.validation_checks:
+                            st.info("No validation checks specified.")
+                        else:
+                            for v_idx, check in enumerate(saved_report.validation_checks, 1):
+                                st.markdown(f"**Check #{v_idx}:** Target Component: `{check.target_component}`")
+                                st.markdown(f"- **Method:** {check.verification_method}")
+                                st.markdown(f"- **Acceptance Criteria:** {check.acceptance_criteria}")
 
 
 def render_incident_timeline(
