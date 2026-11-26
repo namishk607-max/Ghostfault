@@ -1296,6 +1296,25 @@ def render_fault_analysis(
                                 st.markdown(f"- **Method:** {check.verification_method}")
                                 st.markdown(f"- **Acceptance Criteria:** {check.acceptance_criteria}")
 
+                        # 6. Historical Outcome & Maintenance Effectiveness (M9.5.5)
+                        if saved_report.outcome_evaluation:
+                            st.markdown("---")
+                            st.markdown("##### 6. Historical Outcome & Maintenance Effectiveness Evaluation")
+                            eff_val = saved_report.outcome_evaluation.maintenance_effectiveness
+                            eff_badge = {
+                                "EFFECTIVE": "🟢 EFFECTIVE",
+                                "INEFFECTIVE_OR_RECURRED": "🔴 INEFFECTIVE / RECURRED",
+                                "INSUFFICIENT_DATA": "⚪ INSUFFICIENT DATA",
+                                "UNKNOWN": "🟡 UNKNOWN",
+                            }.get(eff_val, eff_val)
+                            st.markdown(f"**Maintenance Effectiveness:** `{eff_badge}`")
+                            st.markdown(f"**Effectiveness Rationale:** {saved_report.outcome_evaluation.effectiveness_rationale}")
+                            st.markdown(f"**Recurrence Pattern Observation:** {saved_report.outcome_evaluation.recurrence_observation}")
+                            if saved_report.outcome_evaluation.historical_learning_points:
+                                st.markdown("**Historical Learnings:**")
+                                for point in saved_report.outcome_evaluation.historical_learning_points:
+                                    st.markdown(f"- {point}")
+
 
 def render_incident_timeline(
     df: pd.DataFrame,
