@@ -73,6 +73,24 @@ def _bounded_str(value: Any, max_len: int, fallback: str = "UNKNOWN") -> str:
     return s
 
 
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp to a timezone-aware UTC datetime, or None if invalid."""
+    if not value or not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 1. Domain Models
 # ---------------------------------------------------------------------------
@@ -161,15 +179,21 @@ class AgentTechnicalReference:
 
 @dataclass(frozen=True)
 class AgentHistoricalOutcome:
-    """Prior confirmed case inspection or hypothesis outcome."""
+    """Prior confirmed case inspection or hypothesis outcome with provenance."""
     case_id: str
     run_id: str
     case_status: str
-    failure_mode: Optional[str]
-    determination: Optional[str]
-    confidence: Optional[str]
-    physical_action_taken: Optional[str]
-    closed_at: Optional[str]
+    outcome_status: str  # VERIFIED_OUTCOME, RECORDED_OBSERVATION, UNRESOLVED, INSUFFICIENT_DATA
+    effectiveness: str   # EFFECTIVE, INEFFECTIVE_OR_RECURRED, INSUFFICIENT_DATA, UNKNOWN
+    failure_mode: Optional[str] = None
+    determination: Optional[str] = None
+    confidence: Optional[str] = None
+    physical_action_taken: Optional[str] = None
+    parts_replaced: List[str] = field(default_factory=list)
+    closure_summary: Optional[str] = None
+    closed_at: Optional[str] = None
+    is_recurring_symptom: bool = False
+    is_same_machine: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -290,6 +314,8 @@ class IndustrialAgentContextAssembler:
             incident_id=incident_id,
             dataset_id=dataset_id,
             machine_id=incident_ctx.machine_id,
+            symptom=incident_ctx.symptom,
+            equipment_ctx=equipment_ctx,
         )
 
         assembled_at = datetime.now(timezone.utc).isoformat()
@@ -453,23 +479,41 @@ class IndustrialAgentContextAssembler:
         incident_id: str,
         dataset_id: str,
         machine_id: str,
+        symptom: Optional[str] = None,
+        equipment_ctx: Optional[AgentEquipmentContext] = None,
     ) -> List[AgentHistoricalOutcome]:
-        """Fetch past outcomes for the same machine or previous runs in this dataset."""
+        """Fetch past outcomes for the same machine or previous runs in this dataset.
+
+        Evaluates outcome classification:
+        - VERIFIED_OUTCOME: Resolved/Closed with verified hypothesis determination.
+        - RECORDED_OBSERVATION: Inspection observations or action recorded without verified hypothesis.
+        - UNRESOLVED: Case in OPEN, IN_REVIEW, or ACTION_TAKEN.
+        - INSUFFICIENT_DATA: Missing case, run, or inspection data.
+
+        Evaluates maintenance effectiveness and failure recurrence.
+        """
         if self.history_store is None:
             return []
 
         outcomes: List[AgentHistoricalOutcome] = []
+        norm_symptom = (symptom or "").strip().lower()
+        symptom_tokens = {t for t in re.split(r"\W+", norm_symptom) if len(t) > 3}
+
         try:
-            # List past investigation runs in this dataset
+            # List past investigation runs strictly scoped to this dataset
             runs = self.history_store.list_runs(
                 store=self.store,
                 dataset_id=dataset_id,
-                limit=20,
+                limit=30,
             )
 
             for run in runs:
-                # Skip current run if matching
                 run_id = run["run_id"]
+                run_inc_id = run.get("incident_id")
+                # Do not evaluate the currently inspected incident as a past historical outcome
+                if run_inc_id == incident_id:
+                    continue
+
                 case = self.history_store.get_case_by_run_id(
                     store=self.store,
                     dataset_id=dataset_id,
@@ -486,46 +530,155 @@ class IndustrialAgentContextAssembler:
                 if not full_case:
                     continue
 
-                # Verify case belongs to dataset
+                # Strictly verify case belongs to dataset
                 if full_case.get("dataset_id") != dataset_id:
                     continue
 
-                case_status = full_case.get("status")
+                case_status = str(full_case.get("status") or "").strip().upper()
                 closed_at = full_case.get("closed_at")
+                closure_summary = full_case.get("closure_summary")
 
                 # Extract inspections and outcomes
                 inspections = full_case.get("inspections", [])
                 action_taken = None
+                parts_replaced: List[str] = []
+                observations = None
                 if inspections:
-                    # Latest inspection action
-                    action_taken = inspections[-1].get("physical_action_taken")
+                    latest_insp = inspections[-1]
+                    action_taken = latest_insp.get("physical_action_taken")
+                    observations = latest_insp.get("observations")
+                    parts_replaced = latest_insp.get("parts_replaced") or []
 
                 hypothesis_outcomes = full_case.get("hypothesis_outcomes", [])
+
+                # Recurrence analysis
+                # Load run details to get machine_id and symptom from snapshot
+                run_details = self.history_store.get_run(
+                    store=self.store,
+                    dataset_id=dataset_id,
+                    run_id=run_id,
+                )
+                run_snapshot = (run_details.get("incident_snapshot") or {}) if run_details else {}
+                run_machine = run.get("machine_id") or run_snapshot.get("machine_id")
+                same_machine = bool(machine_id and run_machine and machine_id.upper() == run_machine.upper() and machine_id.upper() != "UNKNOWN")
+
+                # Check symptom overlap
+                run_symptom = run.get("symptom") or run_snapshot.get("symptom") or ""
+                run_sym_tokens = {t for t in re.split(r"\W+", run_symptom.lower()) if len(t) > 3}
+                # Require at least two meaningful overlapping tokens for recurrence detection
+                is_recurring = bool(symptom_tokens and run_sym_tokens and len(symptom_tokens & run_sym_tokens) >= 2)  # require >=2 overlapping tokens
+
                 if hypothesis_outcomes:
                     for ho in hypothesis_outcomes:
+                        det = str(ho.get("determination") or "").strip().upper()
+                        conf = str(ho.get("confidence") or "").strip().upper()
+
+                        # Classify outcome status
+                        if case_status in ("RESOLVED", "CLOSED") and det in ("VERIFIED_CORRECT", "PARTIALLY_CORRECT"):
+                            outcome_status = "VERIFIED_OUTCOME"
+                            # Maintenance effectiveness is separate from diagnostic correctness.
+                            # Recurrence on the same machine always overrides to INEFFECTIVE_OR_RECURRED.
+                            if same_machine and is_recurring:
+                                effectiveness = "INEFFECTIVE_OR_RECURRED"
+                            else:
+                                # Require a follow-up inspection strictly AFTER the corrective maintenance action
+                                # that explicitly confirms successful operation.
+                                # Negative or uncertain phrases must NOT produce EFFECTIVE.
+                                _POSITIVE_KW = re.compile(
+                                    r"\b(verified|successful|operating|functional|confirmed\s+ok)\b"
+                                )
+                                _NEGATION_KW = re.compile(
+                                    r"\b(not|no|never|unknown|uncertain|unresolved)\b"
+                                )
+                                repair_insps = [
+                                    insp for insp in inspections
+                                    if bool(str(insp.get("physical_action_taken") or "").strip())
+                                    or bool(insp.get("parts_replaced"))
+                                ]
+                                repair_timestamps = [_parse_iso_dt(insp.get("inspected_at")) for insp in repair_insps]
+                                post_repair_verified = False
+                                if repair_insps and all(ts is not None for ts in repair_timestamps):
+                                    latest_repair_ts = max(ts for ts in repair_timestamps if ts is not None)
+                                    for insp in inspections:
+                                        insp_ts = _parse_iso_dt(insp.get("inspected_at"))
+                                        if insp_ts is None or insp_ts <= latest_repair_ts:
+                                            continue
+                                        obs_raw = str(insp.get("observations", "")).lower()
+                                        for clause in re.split(r"[.;\n]+", obs_raw):
+                                            if _POSITIVE_KW.search(clause) and not _NEGATION_KW.search(clause):
+                                                post_repair_verified = True
+                                                break
+                                        if post_repair_verified:
+                                            break
+                                effectiveness = "EFFECTIVE" if post_repair_verified else "UNKNOWN"
+                        elif case_status in ("RESOLVED", "CLOSED") and det in ("INCORRECT", "INCONCLUSIVE"):
+                            outcome_status = "VERIFIED_OUTCOME"
+                            effectiveness = "INEFFECTIVE_OR_RECURRED" if det == "INCORRECT" else "INSUFFICIENT_DATA"
+                        elif case_status in ("OPEN", "IN_REVIEW", "ACTION_TAKEN"):
+                            outcome_status = "UNRESOLVED"
+                            effectiveness = "INSUFFICIENT_DATA"
+                        else:
+                            outcome_status = "RECORDED_OBSERVATION" if action_taken or observations else "INSUFFICIENT_DATA"
+                            effectiveness = "INSUFFICIENT_DATA"
+
                         outcomes.append(
                             AgentHistoricalOutcome(
                                 case_id=full_case["case_id"],
                                 run_id=run_id,
                                 case_status=_bounded_str(case_status, 32),
+                                outcome_status=outcome_status,
+                                effectiveness=effectiveness,
                                 failure_mode=_bounded_str(ho.get("failure_mode"), 80),
                                 determination=_bounded_str(ho.get("determination"), 40),
-                                confidence=_bounded_str(ho.get("confidence"), 40),
+                                confidence=_bounded_str(conf, 40),
                                 physical_action_taken=_bounded_str(action_taken, 160, fallback=None),
+                                parts_replaced=[_bounded_str(p, 60) for p in parts_replaced][:5],
+                                closure_summary=_bounded_str(closure_summary, 200, fallback=None),
                                 closed_at=closed_at,
+                                is_recurring_symptom=is_recurring,
+                                is_same_machine=same_machine,
                             )
                         )
-                elif action_taken:
+                elif action_taken or observations:
+                    # Observation or physical action without hypothesis outcome determination
+                    outcome_status = "UNRESOLVED" if case_status in ("OPEN", "IN_REVIEW", "ACTION_TAKEN") else "RECORDED_OBSERVATION"
+                    effectiveness = "INSUFFICIENT_DATA"
                     outcomes.append(
                         AgentHistoricalOutcome(
                             case_id=full_case["case_id"],
                             run_id=run_id,
                             case_status=_bounded_str(case_status, 32),
+                            outcome_status=outcome_status,
+                            effectiveness=effectiveness,
                             failure_mode=None,
                             determination=None,
                             confidence=None,
                             physical_action_taken=_bounded_str(action_taken, 160, fallback=None),
+                            parts_replaced=[_bounded_str(p, 60) for p in parts_replaced][:5],
+                            closure_summary=_bounded_str(closure_summary, 200, fallback=None),
                             closed_at=closed_at,
+                            is_recurring_symptom=is_recurring,
+                            is_same_machine=same_machine,
+                        )
+                    )
+                else:
+                    # Case exists but lacks inspections or outcome determinations
+                    outcomes.append(
+                        AgentHistoricalOutcome(
+                            case_id=full_case["case_id"],
+                            run_id=run_id,
+                            case_status=_bounded_str(case_status, 32),
+                            outcome_status="INSUFFICIENT_DATA",
+                            effectiveness="INSUFFICIENT_DATA",
+                            failure_mode=None,
+                            determination=None,
+                            confidence=None,
+                            physical_action_taken=None,
+                            parts_replaced=[],
+                            closure_summary=_bounded_str(closure_summary, 200, fallback=None),
+                            closed_at=closed_at,
+                            is_recurring_symptom=is_recurring,
+                            is_same_machine=same_machine,
                         )
                     )
 
@@ -601,6 +754,18 @@ class AdvisoryValidationCheck:
 
 
 @dataclass(frozen=True)
+class AdvisoryOutcomeEvaluation:
+    """Evaluation of past maintenance actions, effectiveness, and recurrence patterns."""
+    maintenance_effectiveness: str  # EFFECTIVE, INEFFECTIVE_OR_RECURRED, INSUFFICIENT_DATA, UNKNOWN
+    effectiveness_rationale: str
+    recurrence_observation: str
+    historical_learning_points: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class IndustrialAdvisoryReport:
     """Complete, validated structured advisory report from AI reasoning."""
     incident_id: str
@@ -611,6 +776,7 @@ class IndustrialAdvisoryReport:
     reliability_assessment: AdvisoryReliabilityAssessment
     uncertainty_and_gaps: AdvisoryUncertaintyAndGaps
     validation_checks: List[AdvisoryValidationCheck]
+    outcome_evaluation: Optional[AdvisoryOutcomeEvaluation] = None
     disclaimer: str = (
         "ADVISORY ONLY: Generated by the Industrial Intelligence Agent for decision "
         "support. This assessment does NOT constitute verified incident evidence, "
@@ -697,13 +863,18 @@ def build_safe_agent_payload(context: IndustrialAgentContext) -> Dict[str, Any]:
             "passage_excerpt": _bounded_str(ref.snippet, 250),
         })
 
-    # 5. Historical outcomes (anonymous failure modes and confirmed determinations)
+    # 5. Historical outcomes (anonymous failure modes, recurrence indicators, and confirmed determinations)
     sanitized_outcomes = []
-    for out in context.historical_outcomes[:3]:
+    for out in context.historical_outcomes[:4]:
         sanitized_outcomes.append({
             "past_failure_mode": _bounded_str(out.failure_mode, 60, fallback="UNSPECIFIED"),
             "past_determination": _bounded_str(out.determination, 40, fallback="UNSPECIFIED"),
+            "outcome_status": out.outcome_status,
+            "effectiveness": out.effectiveness,
+            "is_same_machine": out.is_same_machine,
+            "is_recurring_symptom": out.is_recurring_symptom,
             "past_action_taken": _bounded_str(out.physical_action_taken, 100, fallback="UNSPECIFIED"),
+            "parts_replaced": [_bounded_str(p, 40) for p in out.parts_replaced][:3],
         })
 
     return {
@@ -719,6 +890,7 @@ def build_safe_agent_payload(context: IndustrialAgentContext) -> Dict[str, Any]:
 ALLOWED_RECURRENCE_RISK = {"HIGH", "MODERATE", "LOW", "UNKNOWN"}
 ALLOWED_ACTION_TYPES = {"INSPECTION", "LUBRICATION", "ALIGNMENT", "OVERHAUL", "TESTING", "REPLACEMENT", "CLEANING", "MONITORING"}
 ALLOWED_PRIORITIES = {"IMMEDIATE", "NEXT_SHUTDOWN", "ROUTINE"}
+ALLOWED_EFFECTIVENESS = {"EFFECTIVE", "INEFFECTIVE_OR_RECURRED", "INSUFFICIENT_DATA", "UNKNOWN"}
 
 
 def _validate_structured_report_json(
@@ -912,6 +1084,31 @@ def _validate_structured_report_json(
             )
         )
 
+    # 6. Maintenance outcome & recurrence evaluation (M9.5.5)
+    outcome_eval = None
+    raw_outcome = data.get("outcome_evaluation")
+    if isinstance(raw_outcome, dict):
+        raw_eff = str(raw_outcome.get("maintenance_effectiveness") or "").strip().upper()
+        if raw_eff not in ALLOWED_EFFECTIVENESS:
+            raw_eff = "INSUFFICIENT_DATA"
+
+        learning_points = raw_outcome.get("historical_learning_points", [])
+        if not isinstance(learning_points, list):
+            learning_points = []
+
+        outcome_eval = AdvisoryOutcomeEvaluation(
+            maintenance_effectiveness=raw_eff,
+            effectiveness_rationale=_bounded_str(
+                raw_outcome.get("effectiveness_rationale"), 400, fallback="Insufficient historical outcome data recorded."
+            ),
+            recurrence_observation=_bounded_str(
+                raw_outcome.get("recurrence_observation"), 300, fallback="No recurring failure pattern confirmed."
+            ),
+            historical_learning_points=[
+                _bounded_str(p, 160) for p in learning_points if isinstance(p, str) and p.strip()
+            ][:5],
+        )
+
     return IndustrialAdvisoryReport(
         incident_id=incident_id,
         dataset_id=dataset_id,
@@ -921,6 +1118,7 @@ def _validate_structured_report_json(
         reliability_assessment=reliability,
         uncertainty_and_gaps=uncertainty,
         validation_checks=validation_checks,
+        outcome_evaluation=outcome_eval,
     )
 
 
@@ -994,7 +1192,13 @@ def generate_industrial_advisory(
         '      "verification_method": string,\n'
         '      "acceptance_criteria": string\n'
         "    }\n"
-        "  ]\n"
+        "  ],\n"
+        '  "outcome_evaluation": {\n'
+        '    "maintenance_effectiveness": "EFFECTIVE" | "INEFFECTIVE_OR_RECURRED" | "INSUFFICIENT_DATA" | "UNKNOWN",\n'
+        '    "effectiveness_rationale": string,\n'
+        '    "recurrence_observation": string,\n'
+        '    "historical_learning_points": [string]\n'
+        "  }\n"
         "}"
     )
 
