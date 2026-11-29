@@ -172,6 +172,7 @@ class AgentTechnicalReference:
     relevance_score: float
     snippet: str
     is_proprietary_restricted: bool = False
+    dataset_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -445,6 +446,7 @@ class IndustrialAgentContextAssembler:
                 dataset_id=dataset_id,
                 analysis_result=analysis_result,
                 max_references=MAX_TECH_REFS_COUNT,
+                reviewed_only=True,
             )
         except Exception:
             return []
@@ -469,6 +471,7 @@ class IndustrialAgentContextAssembler:
                     relevance_score=round(ref.relevance_score, 4),
                     snippet=_bounded_str(ref.text, MAX_TECH_REF_SNIPPET_LEN),
                     is_proprietary_restricted=getattr(ref, "is_proprietary_restricted", False),
+                    dataset_id=getattr(ref, "dataset_id", None),
                 )
             )
 
@@ -797,6 +800,32 @@ MAX_AGENT_RESPONSE_CHARS = 6000
 MAX_AGENT_OUTPUT_TOKENS = 1200
 
 
+_WIN_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|;,)]+|\\\\[^\s\\/'\"<>|;,)]+[\\/][^\s\"'<>|;,)]+)"
+)
+_UNIX_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[\"'=:,]))/(?:[a-zA-Z0-9._-]+/)+[a-zA-Z0-9._-]*"
+)
+_WORK_ORDER_RE = re.compile(
+    r"\b(?:WO|WORK[\s_-]?ORDER|TKT|TICKET|INC|REQ|SR|CR|PM)(?:\s*#\s*|[-_])?(?:\d{2,}(?:[-_]\d+)*|[A-Z0-9]*\d{2,}[A-Z0-9-]*)\b",
+    re.IGNORECASE,
+)
+_ASSET_TAG_RE = re.compile(
+    r"\b(?!(?:ISO|API|ASME|ASTM|IEEE|IEC|ANSI|NFPA|NEMA|OSHA|DIN|BS|EN)[-_])[A-Z]{2,8}[-_]\d{2,6}(?:[-_][A-Z0-9]+)*\b"
+)
+
+
+def _redact_sensitive_free_text(value: Any) -> Any:
+    """Conservatively redact filesystem paths, work-order/ticket IDs, and asset tags."""
+    if value is None or not isinstance(value, str):
+        return value
+    text = _WIN_PATH_RE.sub("[REDACTED_PATH]", value)
+    text = _UNIX_PATH_RE.sub("[REDACTED_PATH]", text)
+    text = _WORK_ORDER_RE.sub("[REDACTED_ID]", text)
+    text = _ASSET_TAG_RE.sub("[REDACTED_ASSET]", text)
+    return text
+
+
 def build_safe_agent_payload(context: IndustrialAgentContext) -> Dict[str, Any]:
     """Sanitize and package IndustrialAgentContext for the AI gateway.
 
@@ -818,42 +847,47 @@ def build_safe_agent_payload(context: IndustrialAgentContext) -> Dict[str, Any]:
             "category": _bounded_str(context.equipment.category_name or context.equipment.category_code, 80),
             "subtype": _bounded_str(context.equipment.subtype_name or context.equipment.subtype_code, 80),
             "manufacturer": _bounded_str(context.equipment.manufacturer, 80),
-            "model": _bounded_str(context.equipment.model, 80),
+            "model": _bounded_str(_redact_sensitive_free_text(context.equipment.model), 80),
             "criticality": _bounded_str(context.equipment.criticality, 32),
         }
 
     # 2. Bounded symptom facts (purely mechanical descriptions, no identifiers)
     sanitized_incident = {
-        "symptom": _bounded_str(context.incident.symptom, 400),
-        "maintenance_action_summary": _bounded_str(context.incident.maintenance_action, 400),
+        "symptom": _bounded_str(_redact_sensitive_free_text(context.incident.symptom), 400),
+        "maintenance_action_summary": _bounded_str(_redact_sensitive_free_text(context.incident.maintenance_action), 400),
     }
 
     # 3. Deterministic hypotheses (verified status and technical rationale only, no raw text)
     sanitized_findings = []
     for f in context.findings[:3]:
         supporting_rationales = [
-            _bounded_str(item.relevance_reason, 120)
+            _bounded_str(_redact_sensitive_free_text(item.relevance_reason), 120)
             for item in f.supporting_reasons[:2]
         ]
         contradictory_rationales = [
-            _bounded_str(item.relevance_reason, 120)
+            _bounded_str(_redact_sensitive_free_text(item.relevance_reason), 120)
             for item in f.contradictory_reasons[:2]
         ]
         sanitized_findings.append({
-            "hypothesis_title": _bounded_str(f.title, 100),
-            "description": _bounded_str(f.description, 200),
+            "hypothesis_title": _bounded_str(_redact_sensitive_free_text(f.title), 100),
+            "description": _bounded_str(_redact_sensitive_free_text(f.description), 200),
             "deterministic_verification_status": f.verification_status,
             "evidence_strength": f.evidence_strength,
             "supporting_rationales": supporting_rationales,
             "contradictory_rationales": contradictory_rationales,
-            "deterministic_suggested_checks": f.suggested_checks[:2],
+            "deterministic_suggested_checks": [
+                _bounded_str(_redact_sensitive_free_text(c), 160)
+                for c in f.suggested_checks[:2]
+            ],
         })
 
-    # 4. Contextual technical references (OEM manual/standard excerpts, strictly bounded)
+    # 4. Contextual technical references (global, non-restricted OEM manual/standard excerpts only)
     sanitized_references = []
     for ref in context.technical_references[:3]:
-        # Never send proprietary restricted content off-machine to external AI gateway
+        # Never send proprietary restricted content or dataset-scoped documents off-machine
         if getattr(ref, "is_proprietary_restricted", False):
+            continue
+        if getattr(ref, "dataset_id", None) is not None:
             continue
         sanitized_references.append({
             "title": _bounded_str(ref.title, 100),
@@ -867,14 +901,14 @@ def build_safe_agent_payload(context: IndustrialAgentContext) -> Dict[str, Any]:
     sanitized_outcomes = []
     for out in context.historical_outcomes[:4]:
         sanitized_outcomes.append({
-            "past_failure_mode": _bounded_str(out.failure_mode, 60, fallback="UNSPECIFIED"),
+            "past_failure_mode": _bounded_str(_redact_sensitive_free_text(out.failure_mode), 60, fallback="UNSPECIFIED"),
             "past_determination": _bounded_str(out.determination, 40, fallback="UNSPECIFIED"),
             "outcome_status": out.outcome_status,
             "effectiveness": out.effectiveness,
             "is_same_machine": out.is_same_machine,
             "is_recurring_symptom": out.is_recurring_symptom,
-            "past_action_taken": _bounded_str(out.physical_action_taken, 100, fallback="UNSPECIFIED"),
-            "parts_replaced": [_bounded_str(p, 40) for p in out.parts_replaced][:3],
+            "past_action_taken": _bounded_str(_redact_sensitive_free_text(out.physical_action_taken), 100, fallback="UNSPECIFIED"),
+            "parts_replaced": [_bounded_str(_redact_sensitive_free_text(p), 40) for p in out.parts_replaced][:3],
         })
 
     return {
@@ -891,6 +925,64 @@ ALLOWED_RECURRENCE_RISK = {"HIGH", "MODERATE", "LOW", "UNKNOWN"}
 ALLOWED_ACTION_TYPES = {"INSPECTION", "LUBRICATION", "ALIGNMENT", "OVERHAUL", "TESTING", "REPLACEMENT", "CLEANING", "MONITORING"}
 ALLOWED_PRIORITIES = {"IMMEDIATE", "NEXT_SHUTDOWN", "ROUTINE"}
 ALLOWED_EFFECTIVENESS = {"EFFECTIVE", "INEFFECTIVE_OR_RECURRED", "INSUFFICIENT_DATA", "UNKNOWN"}
+NO_GROUNDED_HYPOTHESIS = "NO GROUNDED HYPOTHESIS"
+_ALLOWED_EMPTY_HYPO_SENTINELS = {
+    NO_GROUNDED_HYPOTHESIS,
+    "NONE",
+    "NO DETERMINISTIC HYPOTHESIS",
+    "INSUFFICIENT EVIDENCE",
+}
+_SPEC_VALUE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:nm|n·m|ft-?lb|lb-?ft|psi|bar|kpa|mpa|°\s*[cf]|deg\s*[cf]|rpm|mm|mil|mils|um|µm|hz|kv|ma)\b",
+    re.IGNORECASE,
+)
+
+
+def _validate_str_list(value: Any, field_name: str, item_max_len: int = 160, max_items: int = 5) -> List[str]:
+    """Validate that a JSON field is a list of non-empty strings, rejecting invalid types."""
+    if not isinstance(value, list):
+        raise GatewayResponseError(f"'{field_name}' must be a list of strings.")
+    result: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise GatewayResponseError(f"All items in '{field_name}' must be strings.")
+        stripped = item.strip()
+        if stripped:
+            result.append(_bounded_str(stripped, item_max_len))
+    return result[:max_items]
+
+
+def _extract_unsupported_specs(text: str, eligible_references: Optional[Sequence[AgentTechnicalReference]]) -> List[str]:
+    """Return numeric specification tokens in text that are not backed by any eligible reference."""
+    matches = _SPEC_VALUE_RE.findall(text or "")
+    if not matches:
+        return []
+    ref_corpus = " ".join(
+        f"{getattr(r, 'title', '')} {getattr(r, 'snippet', '')}".lower()
+        for r in (eligible_references or [])
+    )
+    unsupported: List[str] = []
+    for m in matches:
+        norm = re.sub(r"\s+", " ", m.strip().lower())
+        compact = re.sub(r"\s+", "", m.strip().lower())
+        if norm not in ref_corpus and compact not in ref_corpus.replace(" ", ""):
+            unsupported.append(m.strip())
+    return unsupported
+
+
+def _reference_matches_eligible(ref_text: str, eligible_references: Optional[Sequence[AgentTechnicalReference]]) -> bool:
+    """Return True if ref_text corresponds to at least one eligible global non-restricted reference."""
+    if not eligible_references or not ref_text:
+        return False
+    low = ref_text.lower()
+    for ref in eligible_references:
+        title = (getattr(ref, "title", "") or "").strip().lower()
+        pub = (getattr(ref, "publisher_author", "") or "").strip().lower()
+        if title and (title in low or low in title):
+            return True
+        if pub and len(pub) > 3 and pub in low:
+            return True
+    return False
 
 
 def _validate_structured_report_json(
@@ -898,16 +990,20 @@ def _validate_structured_report_json(
     incident_id: str,
     dataset_id: str,
     allowed_hypothesis_titles: Optional[Sequence[str]] = None,
+    eligible_references: Optional[Sequence[AgentTechnicalReference]] = None,
+    historical_outcomes: Optional[Sequence[AgentHistoricalOutcome]] = None,
 ) -> IndustrialAdvisoryReport:
     """Parse, validate, and construct an IndustrialAdvisoryReport from JSON string.
 
     Enforces:
     - Root must be an object.
-    - Required nested objects and lists with correct types.
+    - Required nested objects and lists with correct types (no silent dropping of invalid types).
     - String length limits and collection size limits.
-    - Allowed enum values for priorities, action types, and recurrence risks.
+    - Strict enum values for priorities, action types, and recurrence risks.
     - Grounding: AI primary hypothesis title must match one of the deterministic
-      hypothesis titles (if any are present). AI cannot invent ungrounded primary hypotheses.
+      hypothesis titles, or explicitly report NO GROUNDED HYPOTHESIS when findings are empty.
+    - Specification & citation safety: strips/flags unsupported numeric specs and unverified citations.
+    - Outcome anchoring: AI cannot claim EFFECTIVE without qualifying local historical outcomes.
     """
     if not isinstance(raw_json_str, str) or not raw_json_str.strip():
         raise GatewayResponseError("AI gateway returned an empty response.")
@@ -938,10 +1034,17 @@ def _validate_structured_report_json(
 
     primary_title = _bounded_str(raw_title, 120)
 
-    # Invariant: AI primary hypothesis must match a deterministic finding
-    if allowed_hypothesis_titles:
+    # Invariant: AI primary hypothesis must match a deterministic finding,
+    # or explicitly represent absence of a grounded hypothesis when findings are empty.
+    if allowed_hypothesis_titles is not None:
         normalized_allowed = {t.strip().lower() for t in allowed_hypothesis_titles if t}
-        if primary_title.strip().lower() not in normalized_allowed:
+        if not normalized_allowed:
+            if primary_title.strip().upper() not in _ALLOWED_EMPTY_HYPO_SENTINELS:
+                raise GatewayResponseError(
+                    "Deterministic findings are empty; AI cannot invent a primary diagnosis."
+                )
+            primary_title = NO_GROUNDED_HYPOTHESIS
+        elif primary_title.strip().lower() not in normalized_allowed:
             raise GatewayResponseError(
                 f"AI proposed primary hypothesis '{primary_title}' does not match any "
                 f"deterministic finding. Deterministic hypotheses cannot be overridden."
@@ -951,23 +1054,14 @@ def _validate_structured_report_json(
     if not isinstance(raw_mech, str) or not raw_mech.strip():
         raise GatewayResponseError("'physical_mechanism_explanation' must be a non-empty string.")
 
-    contributing = diag_data.get("contributing_factors", [])
-    if not isinstance(contributing, list):
-        raise GatewayResponseError("'contributing_factors' must be a list of strings.")
-
-    contradicting = diag_data.get("contradicting_factors", [])
-    if not isinstance(contradicting, list):
-        raise GatewayResponseError("'contradicting_factors' must be a list of strings.")
+    contributing_list = _validate_str_list(diag_data.get("contributing_factors", []), "contributing_factors")
+    contradicting_list = _validate_str_list(diag_data.get("contradicting_factors", []), "contradicting_factors")
 
     diag = AdvisoryDiagnosticExplanation(
         primary_hypothesis_title=primary_title,
         physical_mechanism_explanation=_bounded_str(raw_mech, 600),
-        contributing_factors=[
-            _bounded_str(x, 160) for x in contributing if isinstance(x, str) and x.strip()
-        ][:5],
-        contradicting_factors=[
-            _bounded_str(x, 160) for x in contradicting if isinstance(x, str) and x.strip()
-        ][:5],
+        contributing_factors=contributing_list,
+        contradicting_factors=contradicting_list,
     )
 
     # 2. Maintenance recommendations
@@ -982,18 +1076,25 @@ def _validate_structured_report_json(
 
         action_type = str(r.get("action_type") or "").strip().upper()
         if action_type not in ALLOWED_ACTION_TYPES:
-            action_type = "INSPECTION"
+            raise GatewayResponseError(f"Invalid maintenance action_type: '{action_type}'.")
 
         priority = str(r.get("priority") or "").strip().upper()
         if priority not in ALLOWED_PRIORITIES:
-            priority = "ROUTINE"
+            raise GatewayResponseError(f"Invalid maintenance priority: '{priority}'.")
 
         raw_proc = r.get("recommended_procedure")
         if not isinstance(raw_proc, str) or not raw_proc.strip():
             raise GatewayResponseError("Maintenance recommendation 'recommended_procedure' must be a non-empty string.")
 
-        # Enforce qualified engineer sign-off and site-specific procedure verification
         base_proc = _bounded_str(raw_proc, 400)
+        if _extract_unsupported_specs(base_proc, eligible_references):
+            base_proc = _SPEC_VALUE_RE.sub("[UNVERIFIED SPEC]", base_proc)
+            base_proc = _bounded_str(
+                f"{base_proc} Verify exact specifications and limits against OEM documentation and approved site procedures.",
+                400,
+            )
+
+        # Enforce qualified engineer sign-off and site-specific procedure verification
         safety = _bounded_str(
             r.get("safety_precaution"),
             300,
@@ -1005,8 +1106,14 @@ def _validate_structured_report_json(
         ref_str = _bounded_str(
             r.get("authoritative_reference"),
             160,
-            fallback="Verify against OEM technical manual and site procedures.",
+            fallback="Verify against OEM documentation and approved site procedures.",
         )
+        if not _reference_matches_eligible(ref_str, eligible_references):
+            if "oem" not in ref_str.lower() and "site procedure" not in ref_str.lower():
+                ref_str = _bounded_str(
+                    f"{ref_str} (Unverified citation — verify against OEM documentation and approved site procedures.)",
+                    220,
+                )
 
         recs.append(
             AdvisoryMaintenanceRecommendation(
@@ -1025,7 +1132,7 @@ def _validate_structured_report_json(
 
     rec_risk = str(rel_data.get("recurrence_risk") or "").strip().upper()
     if rec_risk not in ALLOWED_RECURRENCE_RISK:
-        rec_risk = "UNKNOWN"
+        raise GatewayResponseError(f"Invalid recurrence_risk: '{rec_risk}'.")
 
     reliability = AdvisoryReliabilityAssessment(
         recurrence_risk=rec_risk,
@@ -1038,28 +1145,10 @@ def _validate_structured_report_json(
     if not isinstance(unc_data, dict):
         raise GatewayResponseError("Missing or invalid 'uncertainty_and_gaps' in AI response.")
 
-    missing_info = unc_data.get("missing_information", [])
-    if not isinstance(missing_info, list):
-        raise GatewayResponseError("'missing_information' must be a list of strings.")
-
-    assumptions = unc_data.get("assumptions_made", [])
-    if not isinstance(assumptions, list):
-        raise GatewayResponseError("'assumptions_made' must be a list of strings.")
-
-    unverified = unc_data.get("unverified_parameters", [])
-    if not isinstance(unverified, list):
-        raise GatewayResponseError("'unverified_parameters' must be a list of strings.")
-
     uncertainty = AdvisoryUncertaintyAndGaps(
-        missing_information=[
-            _bounded_str(x, 160) for x in missing_info if isinstance(x, str) and x.strip()
-        ][:5],
-        assumptions_made=[
-            _bounded_str(x, 160) for x in assumptions if isinstance(x, str) and x.strip()
-        ][:5],
-        unverified_parameters=[
-            _bounded_str(x, 160) for x in unverified if isinstance(x, str) and x.strip()
-        ][:5],
+        missing_information=_validate_str_list(unc_data.get("missing_information", []), "missing_information"),
+        assumptions_made=_validate_str_list(unc_data.get("assumptions_made", []), "assumptions_made"),
+        unverified_parameters=_validate_str_list(unc_data.get("unverified_parameters", []), "unverified_parameters"),
     )
 
     # 5. Validation checks
@@ -1070,12 +1159,20 @@ def _validate_structured_report_json(
     validation_checks = []
     for c in raw_checks[:5]:
         if not isinstance(c, dict):
-            continue
+            raise GatewayResponseError("Each validation check must be an object.")
         crit = _bounded_str(
             c.get("acceptance_criteria"),
             200,
-            fallback="Verify against OEM technical specification.",
+            fallback="Verify against OEM documentation and approved site procedures.",
         )
+        if _extract_unsupported_specs(crit, eligible_references):
+            crit = "Verify acceptance criteria against OEM documentation and approved site procedures."
+        elif not _reference_matches_eligible(crit, eligible_references):
+            if "oem" not in crit.lower() and "site procedure" not in crit.lower():
+                crit = _bounded_str(
+                    f"{crit} (Verify against OEM documentation and approved site procedures.)",
+                    240,
+                )
         validation_checks.append(
             AdvisoryValidationCheck(
                 target_component=_bounded_str(c.get("target_component"), 80, fallback="Primary assembly"),
@@ -1086,27 +1183,46 @@ def _validate_structured_report_json(
 
     # 6. Maintenance outcome & recurrence evaluation (M9.5.5)
     outcome_eval = None
-    raw_outcome = data.get("outcome_evaluation")
-    if isinstance(raw_outcome, dict):
+    if "outcome_evaluation" in data and data["outcome_evaluation"] is not None:
+        raw_outcome = data["outcome_evaluation"]
+        if not isinstance(raw_outcome, dict):
+            raise GatewayResponseError("'outcome_evaluation' must be an object.")
+
         raw_eff = str(raw_outcome.get("maintenance_effectiveness") or "").strip().upper()
         if raw_eff not in ALLOWED_EFFECTIVENESS:
-            raw_eff = "INSUFFICIENT_DATA"
+            raise GatewayResponseError(f"Invalid maintenance_effectiveness: '{raw_eff}'.")
 
-        learning_points = raw_outcome.get("historical_learning_points", [])
-        if not isinstance(learning_points, list):
-            learning_points = []
+        rationale = _bounded_str(
+            raw_outcome.get("effectiveness_rationale"), 400, fallback="Insufficient historical outcome data recorded."
+        )
+
+        # Anchor AI maintenance-effectiveness claims to local historical outcomes
+        if historical_outcomes is not None and raw_eff == "EFFECTIVE":
+            has_local_effective = any(o.effectiveness == "EFFECTIVE" for o in historical_outcomes)
+            if not has_local_effective:
+                if not historical_outcomes or all(o.effectiveness == "INSUFFICIENT_DATA" for o in historical_outcomes):
+                    raw_eff = "INSUFFICIENT_DATA"
+                elif any(o.effectiveness == "INEFFECTIVE_OR_RECURRED" for o in historical_outcomes):
+                    raw_eff = "INEFFECTIVE_OR_RECURRED"
+                else:
+                    raw_eff = "UNKNOWN"
+                rationale = _bounded_str(
+                    f"{rationale} (Anchored to local historical evidence: EFFECTIVE not locally verified.)",
+                    400,
+                )
+
+        learning_points = _validate_str_list(
+            raw_outcome.get("historical_learning_points", []),
+            "historical_learning_points",
+        )
 
         outcome_eval = AdvisoryOutcomeEvaluation(
             maintenance_effectiveness=raw_eff,
-            effectiveness_rationale=_bounded_str(
-                raw_outcome.get("effectiveness_rationale"), 400, fallback="Insufficient historical outcome data recorded."
-            ),
+            effectiveness_rationale=rationale,
             recurrence_observation=_bounded_str(
                 raw_outcome.get("recurrence_observation"), 300, fallback="No recurring failure pattern confirmed."
             ),
-            historical_learning_points=[
-                _bounded_str(p, 160) for p in learning_points if isinstance(p, str) and p.strip()
-            ][:5],
+            historical_learning_points=learning_points,
         )
 
     return IndustrialAdvisoryReport(
@@ -1152,7 +1268,7 @@ def generate_industrial_advisory(
         "STRICT SAFETY & REASONING RULES:\n"
         "1. ADVISORY ONLY: Your output is tentative decision support. You have NO authority to authorize repairs.\n"
         "2. EVIDENCE-FIRST: Strictly respect deterministic findings and verification statuses (supported/contradicted/inconclusive). "
-        "Do not contradict verified facts.\n"
+        "Do not contradict verified facts. If deterministic_findings is empty, set primary_hypothesis_title to 'NO GROUNDED HYPOTHESIS'.\n"
         "3. NO INVENTED SPECIFICATIONS: NEVER invent safety-critical torque values, clearance tolerances, temperature limits, "
         "or pressure limits. If exact specifications are not present in the provided technical literature, you MUST cite the "
         "applicable OEM manual/standard title or explicitly state 'Verify against OEM technical manual'.\n"
@@ -1239,11 +1355,18 @@ def generate_industrial_advisory(
 
     # 5. Parse and validate structured output
     allowed_hypo_titles = [f.title for f in context.findings if f.title]
+    eligible_refs = [
+        r for r in context.technical_references
+        if not getattr(r, "is_proprietary_restricted", False)
+        and getattr(r, "dataset_id", None) is None
+    ]
     report = _validate_structured_report_json(
         raw_json_str=raw_content,
         incident_id=context.incident.incident_id,
         dataset_id=context.active_dataset_id,
         allowed_hypothesis_titles=allowed_hypo_titles,
+        eligible_references=eligible_refs,
+        historical_outcomes=context.historical_outcomes,
     )
 
     return report

@@ -307,7 +307,8 @@ class TestIndustrialAgentContextAssembly:
         ) = agent_env
 
         # Attempt to assemble context for un-registered dataset
-        analysis = _make_dummy_analysis_result("INC-PUMP-001", [], dataset_id="DATASET-PLANT-1")
+        hypo = _make_dummy_hypothesis("Bearing Lubrication Breakdown", "Lack of lubrication.")
+        analysis = _make_dummy_analysis_result("INC-PUMP-001", [hypo], dataset_id="DATASET-PLANT-1")
         with pytest.raises(DatasetOwnershipError, match="not registered"):
             assembler.assemble_context(
                 incident_id="INC-PUMP-001",
@@ -416,7 +417,8 @@ class TestIndustrialAgentContextAssembly:
         doc_count_before = len(know_store.list_documents("DATASET-PLANT-1"))
         runs_before = len(history_store.list_runs(store, "DATASET-PLANT-1"))
 
-        analysis = _make_dummy_analysis_result("INC-PUMP-001", [], dataset_id="DATASET-PLANT-1")
+        hypo = _make_dummy_hypothesis("Bearing Lubrication Breakdown", "Lack of lubrication.")
+        analysis = _make_dummy_analysis_result("INC-PUMP-001", [hypo], dataset_id="DATASET-PLANT-1")
         _ = assembler.assemble_context(
             incident_id="INC-PUMP-001",
             dataset_id="DATASET-PLANT-1",
@@ -646,7 +648,8 @@ class TestIndustrialAgentStructuredReasoning:
         """Ensure AI advisory generation is strictly read-only and mutates zero tables."""
         store, eq_reg, know_store, *_, hist_store, assembler = agent_env
 
-        analysis = _make_dummy_analysis_result("INC-PUMP-001", [], dataset_id="DATASET-PLANT-1")
+        hypo = _make_dummy_hypothesis("Bearing Lubrication Breakdown", "Lack of lubrication.")
+        analysis = _make_dummy_analysis_result("INC-PUMP-001", [hypo], dataset_id="DATASET-PLANT-1")
         ctx = assembler.assemble_context(
             incident_id="INC-PUMP-001",
             dataset_id="DATASET-PLANT-1",

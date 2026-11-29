@@ -48,6 +48,7 @@ class ContextualTechnicalReference:
     manufacturer: Optional[str] = None
     matched_hypothesis_title: Optional[str] = None
     matched_keywords: Optional[str] = None
+    is_proprietary_restricted: bool = False
     reference_disclaimer: str = (
         "Contextual Reference Only: External engineering knowledge, standards, "
         "and manuals provide technical baseline context and do not constitute "
@@ -151,6 +152,7 @@ class TechnicalKnowledgeAdvisor:
         dataset_id: str,
         analysis_result: Optional[FaultAnalysisResult] = None,
         max_references: int = 6,
+        reviewed_only: bool = False,
     ) -> List[ContextualTechnicalReference]:
         """Conditioned technical retrieval for an incident and its associated equipment."""
         if not incident_id or not incident_id.strip():
@@ -158,7 +160,7 @@ class TechnicalKnowledgeAdvisor:
         if not dataset_id or not dataset_id.strip():
             return []
 
-        # 1. Fetch reviewed or pending incident-equipment associations
+        # 1. Fetch incident-equipment associations
         associations = self.equipment_registry.list_incident_associations(
             dataset_id=dataset_id,
             incident_id=incident_id.strip(),
@@ -166,8 +168,11 @@ class TechnicalKnowledgeAdvisor:
 
         associated_assets: List[Dict[str, Any]] = []
         for assoc in associations:
-            # Respect REJECTED status: do not condition retrieval on rejected links
-            if assoc.get("review_status") == "REJECTED":
+            status = assoc.get("review_status")
+            if reviewed_only:
+                if status != "REVIEWED":
+                    continue
+            elif status == "REJECTED":
                 continue
             eq_id = assoc.get("equipment_id")
             if eq_id:
@@ -285,6 +290,7 @@ class TechnicalKnowledgeAdvisor:
                             manufacturer=match.manufacturer,
                             matched_hypothesis_title=q_item["hypothesis_title"],
                             matched_keywords=q_item["query"],
+                            is_proprietary_restricted=getattr(match, "is_proprietary_restricted", False),
                         )
                     )
 

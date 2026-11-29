@@ -1216,8 +1216,8 @@ def render_fault_analysis(
                         except GatewayError as gw_exc:
                             st.error(f"Advisory Generation Failed: {gw_exc}")
                             st.session_state.pop(advisory_report_key, None)
-                        except Exception as gen_exc:
-                            st.error(f"Context Gathering Error: {gen_exc}")
+                        except Exception:
+                            st.error("Context Gathering Error: Unable to assemble local incident context safely.")
                             st.session_state.pop(advisory_report_key, None)
 
                 saved_report: Optional[IndustrialAdvisoryReport] = st.session_state.get(advisory_report_key)

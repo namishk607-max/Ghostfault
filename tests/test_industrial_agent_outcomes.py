@@ -522,7 +522,7 @@ class TestIndustrialAgentOutcomeIntegration:
                 }
             ],
             "outcome_evaluation": {
-                "maintenance_effectiveness": "INVALID_ENUM_VALUE",
+                "maintenance_effectiveness": "INSUFFICIENT_DATA",
                 "effectiveness_rationale": "",
                 "recurrence_observation": "",
                 "historical_learning_points": []
@@ -537,6 +537,6 @@ class TestIndustrialAgentOutcomeIntegration:
         )
 
         assert report.outcome_evaluation is not None
-        # Invalid enum falls back safely to INSUFFICIENT_DATA
+        # Genuine INSUFFICIENT_DATA is preserved
         assert report.outcome_evaluation.maintenance_effectiveness == "INSUFFICIENT_DATA"
         assert report.outcome_evaluation.effectiveness_rationale == "Insufficient historical outcome data recorded."

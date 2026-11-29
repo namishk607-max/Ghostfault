@@ -42,6 +42,7 @@ class KnowledgeSearchResult:
     equipment_subtype: Optional[str] = None
     manufacturer: Optional[str] = None
     sha256_hash: Optional[str] = None
+    is_proprietary_restricted: bool = False
     reference_disclaimer: str = (
         "Contextual Reference Only: External engineering knowledge, standards, "
         "and manuals provide technical baseline context and do not constitute "
@@ -398,6 +399,7 @@ class KnowledgeSearchIndex:
                     equipment_subtype=meta.equipment_subtype,
                     manufacturer=meta.manufacturer,
                     sha256_hash=meta.sha256_hash,
+                    is_proprietary_restricted=meta.is_proprietary_restricted,
                 )
             )
             if len(results) >= limit:
